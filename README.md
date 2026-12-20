@@ -420,8 +420,9 @@ via PP5PK B, IP 203.0.113.9 → module D · DCS
 ```
 
 The IP appears in the panel (on-air line and module lists) and in the events topic, never in
-"Last heard" or "Recent activity". Links to other reflectors have no IP. A node that already left uses the
-last IP seen.
+"Last heard" or "Recent activity". For a transmission that comes through a link, the IP and the protocol are the link's
+(`via XLXBRA, IP 203.0.113.50 (PP5PK A) → module D · XLX`); the node behind the link has no IP. A node
+that already left uses the last IP seen.
 
 ## Troubleshooting
 

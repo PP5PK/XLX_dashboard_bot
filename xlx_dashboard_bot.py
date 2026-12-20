@@ -850,6 +850,7 @@ class Monitor:
             peers[call] = {
                 "proto": f.get("Protocol", "").strip() or "XLX",
                 "modules": f.get("LinkedModule", "").strip(),
+                "ip": f.get("IP", "").strip() or None,
             }
         stations: List[dict] = []
         for f in blocks("STATION"):
@@ -965,11 +966,19 @@ class Monitor:
             gateway += self.ip_text(tx.node, tx.node_module)
         if tx.node and tx.node != tx.callsign:
             gateway += esc(self.name_suffix(tx.node))
-        text = "via {} ({})".format(esc(tx.peer), gateway) if tx.peer \
-            else "via " + gateway
+        if tx.peer:
+            # Through a link the gateway is the link: 'via XLXBRA, IP x (node)'
+            text = "via {}{} ({})".format(
+                esc(tx.peer), self.peer_ip_text(tx.peer) if ip else "",
+                gateway)
+        else:
+            text = "via " + gateway
         text += " \u2192 module {}".format(esc(tx.module or "?"))
-        if tx.proto:
-            text += " \u00b7 " + esc(tx.proto)
+        proto = tx.proto
+        if not proto and ip and tx.peer:
+            proto = (self.xml_peers.get(tx.peer) or {}).get("proto")
+        if proto:
+            text += " \u00b7 " + esc(proto)
         return text
 
     def render_tx(self, tx: Tx, ip: bool = False) -> str:
@@ -977,17 +986,24 @@ class Monitor:
             self.cs(tx.callsign), esc(self.name_suffix(tx.callsign)),
             tx.duration, self.tx_route(tx, ip))
 
-    def ip_text(self, callsign: str, module: str) -> str:
+    def ip_text(self, callsign: str, module: str, loose: bool = False) -> str:
         """', IP x.x.x.x' of a node, or '' when unknown (and for links to
-        other reflectors). A node that already left uses the last IP seen."""
+        other reflectors). A node that already left uses the last IP seen.
+        Only an exact callsign + module match counts, because the same
+        callsign can be a different node on another reflector behind a link
+        (PP5PK A) and on this one (PP5PK B). `loose` also accepts the only
+        known node with that callsign (DPlus nodes get their module later)."""
         if not callsign or callsign in self.xml_peers:
             return ""
         key = (callsign, module)
         ip = (self.xml_nodes.get(key) or {}).get("ip") or self.last_ip.get(key)
-        if not ip:
-            # DPlus nodes change their module once identified: any module
-            ip = next((v for (c, _m), v in self.last_ip.items()
-                       if c == callsign), None)
+        if not ip and loose:
+            found = {v for (c, _m), v in self.last_ip.items() if c == callsign}
+            ip = found.pop() if len(found) == 1 else None
+        return ", IP " + esc(ip) if ip else ""
+
+    def peer_ip_text(self, peer: str) -> str:
+        ip = (self.xml_peers.get(peer) or {}).get("ip")
         return ", IP " + esc(ip) if ip else ""
 
     def render_link(self, kind: str, d: dict, ip: bool = False) -> str:
@@ -998,7 +1014,8 @@ class Monitor:
         else:
             who = "<b>{}</b>".format(
                 self.node_html(d["callsign"], d["module"]))
-        ipt = self.ip_text(d["callsign"], d["module"]) if ip else ""
+        ipt = (self.ip_text(d["callsign"], d["module"], loose=True)
+               if ip else "")
         who += ipt  # 'PP5PK B, IP x.x.x.x' then ', Daniel,'
         name = self.name_of(d["callsign"])
         if name:
