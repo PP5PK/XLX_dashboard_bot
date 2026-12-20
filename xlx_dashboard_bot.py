@@ -37,6 +37,7 @@ import re
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -63,6 +64,20 @@ PROTO_SUFFIX = {"DPLS": "DPlus", "DXTR": "DExtra"}
 
 TG_MAX_CHARS = 3900
 
+# Gatekeeper block alerts (from the former monitor_XLX bot)
+ALERT_TX_WINDOW = 30.0    # s: repeated "transmission attempt" of one callsign
+ALERT_LINK_WINDOW = 15.0  # s: repeated "connection attempt" of one callsign
+# xlxd's numeric protocol ids as printed by the Gatekeeper
+PROTOCOL_NAMES = {
+    "1": "DExtra", "2": "DPlus", "3": "DCS", "4": "XLX Interlink",
+    "5": "DMR+", "6": "DMR MMDVM", "7": "YSF", "8": "ICom G3", "9": "IMRS",
+}
+BLOCK_RE = re.compile(
+    r"Gatekeeper blocking (linking|transmitting) of ([A-Za-z0-9]{3,8})"
+    r"(\s*/?\s*[A-Za-z0-9/ ]{0,4})?\s+@ (\d+\.\d+\.\d+\.\d+) "
+    r"using protocol (-?\d+)")
+JOURNAL_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4})\s")
+
 QRZ_URL = "https://www.qrz.com/db/"
 # Amateur callsign shape: prefix, a digit, suffix ending in a letter, and an
 # optional /P style tail. It keeps names such as XLXBRA or XLX300 unlinked.
@@ -80,6 +95,22 @@ def esc(value) -> str:
 def plain_len(text: str) -> int:
     """Length Telegram counts: the text without the HTML tags."""
     return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
+
+
+def qrz_anchor(callsign: str) -> str:
+    return '<a href="{}{}">{}</a>'.format(
+        QRZ_URL, urllib.parse.quote(callsign, safe=""), esc(callsign))
+
+
+def alert_line(when: float, callsign: str, suffix: str, ip: str, proto: str,
+               text: str) -> str:
+    """Alert message, same layout as the former monitor_XLX bot:
+    '20/12/2026 07:45:12 - CALL[/B], IP x.x.x.x (DPlus) - <text>'."""
+    stamp = time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(when))
+    who = qrz_anchor(callsign) + ("/" + esc(suffix) if suffix else "")
+    return "{} - {}{}, IP {} ({}) - {}".format(
+        stamp, "", who, esc(ip), esc(proto),
+        text)
 
 
 def plural(n: int, singular: str, plural_form: str) -> str:
@@ -125,6 +156,13 @@ class Config:
     panel_thread: Optional[int]
     events_chat_id: str
     events_thread: Optional[int]
+    blocks_chat_id: str
+    blocks_thread: Optional[int]
+    blocks_silent: bool
+    ref_name: str
+    block_alerts: bool
+    journal_unit: str
+    qrz_preview: bool
     activity_lines: int
     state_file: str
     users_db: str
@@ -166,6 +204,14 @@ class Config:
             # Events go to the panel chat unless another one is configured
             events_chat_id=get("TG_EVENTS_CHAT_ID") or get("TG_CHAT_ID"),
             events_thread=opt_int("TG_EVENTS_THREAD_ID"),
+            # Gatekeeper block alerts
+            blocks_chat_id=get("TG_BLOCKS_CHAT_ID") or get("TG_CHAT_ID"),
+            blocks_thread=opt_int("TG_BLOCKS_THREAD_ID"),
+            blocks_silent=flag("XLX_BLOCK_SILENT", False),
+            ref_name=get("XLX_BLOCK_REF_NAME"),
+            block_alerts=flag("XLX_BLOCK_ALERTS", False),
+            journal_unit=get("XLX_BLOCK_JOURNAL_UNIT", "xlxd.service"),
+            qrz_preview=flag("XLX_BLOCK_QRZ_PREVIEW", False),
             activity_lines=int(get("XLX_ACTIVITY_LINES", "5")),
             state_file=get("XLX_BOT_STATE",
                            "/var/lib/xlx_dashboard_bot/state.json"),
@@ -302,6 +348,9 @@ class ConsoleSink:
         print("[EVENT] " + self._plain(text).replace("\n", "\n        "),
               flush=True)
 
+    def send_alert(self, text: str, callsign: str) -> None:
+        print("[ALERT] " + self._plain(text), flush=True)
+
     def set_panel(self, text: str) -> None:
         print("[PANEL]\n" + self._plain(text), flush=True)
 
@@ -319,10 +368,16 @@ class TelegramSink:
         self.panel_thread = cfg.panel_thread
         self.events_chat = cfg.events_chat_id
         self.events_thread = cfg.events_thread
+        self.blocks_chat = cfg.blocks_chat_id
+        self.blocks_thread = cfg.blocks_thread
+        self.blocks_silent = cfg.blocks_silent
+        self.qrz_preview = cfg.qrz_preview
         self.silent = cfg.silent
         self.panel_interval = cfg.panel_interval
         self.state_file = cfg.state_file
-        self.events: "queue.Queue[str]" = queue.Queue(maxsize=200)
+        # (route, text, callsign for the preview card); route is "events"
+        # or "alerts"
+        self.events: "queue.Queue[tuple]" = queue.Queue(maxsize=200)
         self.lock = threading.Lock()
         self.panel_text: Optional[str] = None
         self.sent_panel: Optional[str] = None
@@ -334,10 +389,16 @@ class TelegramSink:
     # -- public API (called from the monitor thread)
 
     def send_event(self, text: str) -> None:
+        self._enqueue(("events", text, None))
+
+    def send_alert(self, text: str, callsign: str) -> None:
+        self._enqueue(("alerts", text, callsign))
+
+    def _enqueue(self, item: tuple) -> None:
         try:
-            self.events.put_nowait(text)
+            self.events.put_nowait(item)
         except queue.Full:
-            log.warning("Telegram event queue full, dropping an event")
+            log.warning("Telegram event queue full, dropping a message")
 
     def set_panel(self, text: str) -> None:
         with self.lock:
@@ -398,10 +459,17 @@ class TelegramSink:
                 "disable_web_page_preview": True}
 
     def _send_text(self, text: str, chat_id: str,
-                   thread_id: Optional[int] = None) -> Optional[dict]:
+                   thread_id: Optional[int] = None, silent: bool = True,
+                   preview_call: Optional[str] = None) -> Optional[dict]:
         payload = self._base(chat_id)
         payload["text"] = text
-        payload["disable_notification"] = self.silent
+        payload["disable_notification"] = silent
+        if preview_call and self.qrz_preview:
+            # QRZ.com card of the callsign (the former ENABLE_PREVIEW)
+            payload.pop("disable_web_page_preview", None)
+            payload["link_preview_options"] = {
+                "url": QRZ_URL + urllib.parse.quote(preview_call, safe=""),
+                "is_disabled": False, "prefer_large_media": True}
         # Telegram rejects message_thread_id=1: the General topic of a forum
         # group is addressed by leaving the thread id out.
         if thread_id is not None and thread_id != 1:
@@ -442,7 +510,8 @@ class TelegramSink:
             else:
                 log.warning("editMessageText failed: %s", desc or "no response")
                 return
-        res = self._send_text(text, self.chat_id, self.panel_thread)
+        res = self._send_text(text, self.chat_id, self.panel_thread,
+                              self.silent)
         if res and res.get("ok"):
             self.message_id = res["result"]["message_id"]
             self.sent_panel = text
@@ -452,11 +521,17 @@ class TelegramSink:
         last_panel = 0.0
         while not self.stop_evt.is_set():
             try:
-                text = self.events.get(timeout=1.0)
+                item = self.events.get(timeout=1.0)
             except queue.Empty:
-                text = None
-            if text is not None:
-                self._send_text(text, self.events_chat, self.events_thread)
+                item = None
+            if item is not None:
+                route, text, call = item
+                if route == "alerts":
+                    self._send_text(text, self.blocks_chat, self.blocks_thread,
+                                    self.blocks_silent, call)
+                else:
+                    self._send_text(text, self.events_chat,
+                                    self.events_thread, self.silent)
                 time.sleep(1.1)
             with self.lock:
                 panel = self.panel_text
@@ -514,6 +589,7 @@ class Monitor:
 
         self.xml_mtime: Optional[float] = None
         self.xml_nodes: Dict[tuple, dict] = {}
+        self.last_ip: Dict[tuple, str] = {}
         self.xml_peers: Dict[str, dict] = {}
         self.xml_stations: List[dict] = []
         self.xml_warned = False
@@ -576,6 +652,9 @@ class Monitor:
             self.ignored_seen.add(call)
             log.info("Ignoring activity of %s (XLX_IGNORE_CALLSIGNS)", call)
         return hit
+
+    def ref_label(self) -> str:
+        return self.cfg.ref_name or self.reflector or "XLX"
 
     # ---- feed packets ---------------------------------------------------
 
@@ -740,6 +819,9 @@ class Monitor:
         if parsed is None:
             return  # probably caught while being rewritten; retry next tick
         self.xml_nodes, self.xml_peers, self.xml_stations = parsed
+        for key, info in self.xml_nodes.items():
+            if info.get("ip"):
+                self.last_ip[key] = info["ip"]  # kept for the disconnect message
         self.xml_mtime = mtime
         for tx in self.active.values():
             self.try_resolve(tx)
@@ -760,6 +842,7 @@ class Monitor:
             nodes[(call, mod)] = {
                 "proto": f.get("Protocol", "").strip() or None,
                 "linked": f.get("LinkedModule", "").strip(),
+                "ip": f.get("IP", "").strip() or None,
             }
         peers: Dict[str, dict] = {}
         for f in blocks("PEER"):
@@ -872,11 +955,14 @@ class Monitor:
         name = self.name_of(callsign)
         return ", " + name if name else ""
 
-    def tx_route(self, tx: Tx) -> str:
+    def tx_route(self, tx: Tx, ip: bool = False) -> str:
         # The gateway's name is only added when it is not the speaker's own
         # station, otherwise the same person would be listed twice.
         gateway = self.node_html(tx.node, tx.node_module,
                                  link=tx.node != tx.callsign)
+        if ip and tx.node and not tx.peer:
+            # 'via PP5PK B, IP x.x.x.x': the IP follows the gateway's callsign
+            gateway += self.ip_text(tx.node, tx.node_module)
         if tx.node and tx.node != tx.callsign:
             gateway += esc(self.name_suffix(tx.node))
         text = "via {} ({})".format(esc(tx.peer), gateway) if tx.peer \
@@ -886,12 +972,25 @@ class Monitor:
             text += " \u00b7 " + esc(tx.proto)
         return text
 
-    def render_tx(self, tx: Tx) -> str:
+    def render_tx(self, tx: Tx, ip: bool = False) -> str:
         return "\U0001F399 <b>{}</b>{} \u00b7 {:.0f} s\n{}".format(
             self.cs(tx.callsign), esc(self.name_suffix(tx.callsign)),
-            tx.duration, self.tx_route(tx))
+            tx.duration, self.tx_route(tx, ip))
 
-    def render_link(self, kind: str, d: dict) -> str:
+    def ip_text(self, callsign: str, module: str) -> str:
+        """', IP x.x.x.x' of a node, or '' when unknown (and for links to
+        other reflectors). A node that already left uses the last IP seen."""
+        if not callsign or callsign in self.xml_peers:
+            return ""
+        key = (callsign, module)
+        ip = (self.xml_nodes.get(key) or {}).get("ip") or self.last_ip.get(key)
+        if not ip:
+            # DPlus nodes change their module once identified: any module
+            ip = next((v for (c, _m), v in self.last_ip.items()
+                       if c == callsign), None)
+        return ", IP " + esc(ip) if ip else ""
+
+    def render_link(self, kind: str, d: dict, ip: bool = False) -> str:
         # '<b>M0SVU B</b>, Tiago Guizzo,' - the name sits right after the node
         if d["callsign"] in self.xml_peers:
             who = "<b>{}</b>".format(
@@ -899,9 +998,13 @@ class Monitor:
         else:
             who = "<b>{}</b>".format(
                 self.node_html(d["callsign"], d["module"]))
+        ipt = self.ip_text(d["callsign"], d["module"]) if ip else ""
+        who += ipt  # 'PP5PK B, IP x.x.x.x' then ', Daniel,'
         name = self.name_of(d["callsign"])
         if name:
             who += ", {},".format(esc(name))
+        elif ipt:
+            who += ","
         if kind == "connect":
             proto = self.protocol_of(d["callsign"], d["module"])
             proto_txt = " ({})".format(esc(proto)) if proto else ""
@@ -932,7 +1035,7 @@ class Monitor:
                 if extra:
                     who += ", " + esc(", ".join(extra)) + ","
                 lines.append("\U0001F534 {} on air \u00b7 {}".format(
-                    who, self.tx_route(tx)))
+                    who, self.tx_route(tx, ip=True)))
         else:
             lines.append("\U0001F7E2 Idle")
         peers = {n["callsign"] for n in self.nodes
@@ -963,7 +1066,8 @@ class Monitor:
                 if n["callsign"] in self.xml_peers:
                     shown = esc(text)
                 else:
-                    shown = self.node_html(n["callsign"], n["module"])
+                    shown = (self.node_html(n["callsign"], n["module"])
+                             + self.ip_text(n["callsign"], n["module"]))
                 proto = self.protocol_of(n["callsign"], n["module"])
                 if proto and n["callsign"] not in self.xml_peers:
                     shown += " ({})".format(esc(proto))
@@ -971,9 +1075,10 @@ class Monitor:
                 name = self.name_of(n["callsign"])
                 labels.append((text, (esc(name) + ", " if name else "")
                                + shown))
-            lines.append("<b>{}</b> ({}): {}".format(
-                esc(title), len(members),
-                " | ".join(shown for _, shown in sorted(labels))))
+            # One node per line: a long list wrapped in the middle of a
+            # callsign in the narrow Telegram bubble
+            lines.append("<b>{}</b> ({}):".format(esc(title), len(members)))
+            lines.extend(shown for _, shown in sorted(labels))
 
         lines.append("")
         lines.append("<b>Last heard</b>")
@@ -1024,12 +1129,15 @@ class Monitor:
         self.deferred.append(Event(
             kind, data, time.time(), time.monotonic() + self.cfg.xml_wait))
 
-    def publish(self, text: str, notify: bool, when: float) -> None:
+    def publish(self, text: str, notify: bool, when: float,
+                activity_text: Optional[str] = None) -> None:
         """Adds an event to the panel's recent activity and, when enabled,
         posts it as a message (to the events chat or topic)."""
         limit = self.cfg.activity_lines
         if limit > 0:
-            self.activity.append((when, text.replace("\n", " ")))
+            # "Recent activity" shows no IP addresses
+            self.activity.append(
+                (when, (activity_text or text).replace("\n", " ")))
             self.activity.sort(key=lambda a: a[0], reverse=True)
             del self.activity[limit:]
         if notify:
@@ -1039,10 +1147,12 @@ class Monitor:
         if ev.kind == "tx":
             tx = ev.data["tx"]
             self.try_resolve(tx)
-            self.publish(self.render_tx(tx), self.cfg.notify_tx, tx.ts)
+            self.publish(self.render_tx(tx, ip=True), self.cfg.notify_tx,
+                         tx.ts, self.render_tx(tx))
         else:
-            self.publish(self.render_link(ev.kind, ev.data),
-                         self.cfg.notify_links, ev.created_wall)
+            self.publish(self.render_link(ev.kind, ev.data, ip=True),
+                         self.cfg.notify_links, ev.created_wall,
+                         self.render_link(ev.kind, ev.data))
 
     def tick(self) -> None:
         now = time.monotonic()
@@ -1059,10 +1169,104 @@ class Monitor:
             if now >= p["deadline"]:
                 self.pending_removals.remove(p)
                 # The node left 3 s ago, that is how long it was held back
-                self.publish(self.render_link("disconnect", p),
-                             self.cfg.notify_links, time.time() - 3.0)
+                self.publish(self.render_link("disconnect", p, ip=True),
+                             self.cfg.notify_links, time.time() - 3.0,
+                             self.render_link("disconnect", p))
 
         self.update_panel()
+
+
+# --------------------------------------------------------------------------
+# Gatekeeper alerts (xlxd's journal)
+# --------------------------------------------------------------------------
+
+class JournalWatcher(threading.Thread):
+    """Alerts for stations blocked by xlxd's Gatekeeper.
+
+    A blocked station never connects, so it appears neither in the JSON feed
+    nor in the XML file: xlxd only prints a line about it, which is read here
+    from the journal of the xlxd service (needs root or the systemd-journal
+    group)."""
+
+    def __init__(self, cfg: Config, monitor: Monitor, sink):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.monitor = monitor
+        self.sink = sink
+        self.proc: Optional[subprocess.Popen] = None
+        self.stop_evt = threading.Event()
+        self.recent: Dict[tuple, float] = {}
+
+    def stop(self) -> None:
+        self.stop_evt.set()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+    def run(self) -> None:
+        delay = 5.0
+        while not self.stop_evt.is_set():
+            started = time.monotonic()
+            try:
+                self.proc = subprocess.Popen(
+                    ["journalctl", "-u", self.cfg.journal_unit, "-f", "-n", "0",
+                     "-o", "short-iso", "--no-pager"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    universal_newlines=True, bufsize=1)
+            except OSError as exc:
+                log.error("Cannot run journalctl (%s): Gatekeeper alerts are "
+                          "disabled", exc)
+                return
+            for line in self.proc.stdout:
+                try:
+                    self.handle_line(line.rstrip("\n"))
+                except Exception:  # noqa: BLE001
+                    log.exception("Error while handling a journal line")
+            code = self.proc.wait()
+            if self.stop_evt.is_set():
+                return
+            if time.monotonic() - started < 10:
+                delay = min(delay * 2, 300.0)
+                log.warning("journalctl exited with code %s right after the "
+                            "start (permissions?), retrying in %d s",
+                            code, delay)
+            else:
+                delay = 5.0
+            self.stop_evt.wait(delay)
+
+    def handle_line(self, line: str) -> None:
+        log.debug("Journal: %s", line)
+        m = BLOCK_RE.search(line)
+        if not m:
+            return
+        action, callsign, suffix, ip, proto_id = m.groups()
+        suffix = re.sub(r"^\s*/?\s*", "", suffix or "").strip()
+        if self.monitor.is_ignored(callsign):
+            return
+        proto = PROTOCOL_NAMES.get(proto_id, "Unknown")
+        now = time.time()
+        # Anti-spam, same windows as the former bot
+        if action == "transmitting":
+            key, window = (callsign, "transmitting"), ALERT_TX_WINDOW
+        else:
+            key, window = (callsign, "linking", proto), ALERT_LINK_WINDOW
+        if now - self.recent.get(key, 0.0) < window:
+            return
+        self.recent[key] = now
+        for old in [k for k, t in self.recent.items() if now - t > 120]:
+            del self.recent[old]
+        when = now
+        ts = JOURNAL_TS_RE.match(line)
+        if ts:
+            try:
+                when = datetime.strptime(
+                    ts.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+            except ValueError:
+                pass
+        label = ("Connection attempt on " if action == "linking"
+                 else "Transmission attempt on ") + esc(
+                     self.monitor.ref_label())
+        self.sink.send_alert(
+            alert_line(when, callsign, suffix, ip, proto, label), callsign)
 
 
 # --------------------------------------------------------------------------
@@ -1078,12 +1282,18 @@ def main() -> None:
     args = ap.parse_args()
 
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
+        level=(logging.DEBUG if args.verbose or os.environ.get(
+            "XLX_DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
+            else logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
 
     cfg = Config.from_env(args.dry_run)
     sink = ConsoleSink() if cfg.dry_run else TelegramSink(cfg)
     monitor = Monitor(cfg, sink)
+    watcher = None
+    if cfg.block_alerts:
+        watcher = JournalWatcher(cfg, monitor, sink)
+        watcher.start()
 
     def shutdown(signum, _frame):
         log.info("Signal %s received, stopping", signum)
@@ -1095,6 +1305,8 @@ def main() -> None:
     try:
         monitor.run()
     finally:
+        if watcher:
+            watcher.stop()
         sink.stop()
 
 

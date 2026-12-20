@@ -1,5 +1,5 @@
 [Unit]
-Description=XLX JSON feed Telegram monitor
+Description=XLX dashboard Telegram bot
 After=network-online.target xlxd.service
 Wants=network-online.target
 
