@@ -59,9 +59,6 @@ TIME_RE = re.compile(
     r"([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})")
 FIELD_RE = re.compile(r"<([^<>/]+)>(.*?)</\1>", re.S)
 
-# Protocol suffixes used by xlxd in the XML last-heard list
-PROTO_SUFFIX = {"DPLS": "DPlus", "DXTR": "DExtra"}
-
 TG_MAX_CHARS = 3900
 
 # Gatekeeper block alerts (from the former monitor_XLX bot)
@@ -856,12 +853,10 @@ class Monitor:
         for f in blocks("STATION"):
             raw = f.get("Callsign", "")
             call = raw.split("/")[0].strip()
-            suffix = raw.split("/")[1].strip() if "/" in raw else ""
             node, nmod = split_node(f.get("Via node", ""))
             t = f.get("LastHeardTime", "")
             stations.append({
                 "callsign": call,
-                "proto": PROTO_SUFFIX.get(suffix, suffix) or None,
                 "node": node,
                 "node_module": nmod,
                 "module": f.get("On module", "").strip(),
@@ -897,7 +892,6 @@ class Monitor:
             tx.module = s["module"] or tx.module
             tx.peer = (s["peer"] if s["peer"] and
                        s["peer"] != self.reflector else None)
-            tx.proto = s["proto"]
             tx.confirmed = True
             return
         if not tx.module and tx.node:
@@ -910,10 +904,21 @@ class Monitor:
             return "{} (link)".format(callsign)
         return "{} {}".format(callsign, module).strip()
 
+    def find_node(self, callsign: str, module: str) -> Optional[tuple]:
+        """Key of a node in the XML: an exact callsign + module match, or the
+        module-less entry of a DPlus node (it has no module letter in the
+        node list but transmits through one). Never a different module of
+        the same callsign: PP5PK A behind a link is not PP5PK B."""
+        for key in ((callsign, module), (callsign, "")):
+            if key in self.xml_nodes:
+                return key
+        return None
+
     def protocol_of(self, callsign: str, module: str) -> Optional[str]:
         if callsign in self.xml_peers:
             return self.xml_peers[callsign].get("proto")
-        return self.xml_nodes.get((callsign, module), {}).get("proto")
+        key = self.find_node(callsign, module)
+        return self.xml_nodes[key].get("proto") if key else None
 
     def cs(self, callsign: str) -> str:
         """Callsign as HTML, linked to its QRZ.com page when it is a person's
@@ -974,9 +979,12 @@ class Monitor:
         else:
             text = "via " + gateway
         text += " \u2192 module {}".format(esc(tx.module or "?"))
-        proto = tx.proto
-        if not proto and ip and tx.peer:
-            proto = (self.xml_peers.get(tx.peer) or {}).get("proto")
+        # The protocol is the one of the gateway's own entry in the node list.
+        # (The suffix after the callsign in the heard list is whatever the
+        # operator typed into the radio, e.g. ID52 or D75.) Through a link
+        # xlxd does not know which protocol the speaker used on the other
+        # reflector, and the link's own (XLX) would be misleading: none shown.
+        proto = None if tx.peer else self.protocol_of(tx.node, tx.node_module)
         if proto:
             text += " \u00b7 " + esc(proto)
         return text
@@ -995,8 +1003,11 @@ class Monitor:
         known node with that callsign (DPlus nodes get their module later)."""
         if not callsign or callsign in self.xml_peers:
             return ""
-        key = (callsign, module)
-        ip = (self.xml_nodes.get(key) or {}).get("ip") or self.last_ip.get(key)
+        ip = None
+        for key in ((callsign, module), (callsign, "")):
+            ip = (self.xml_nodes.get(key) or {}).get("ip") or self.last_ip.get(key)
+            if ip:
+                break
         if not ip and loose:
             found = {v for (c, _m), v in self.last_ip.items() if c == callsign}
             ip = found.pop() if len(found) == 1 else None

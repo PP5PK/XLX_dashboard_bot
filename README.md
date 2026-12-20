@@ -420,9 +420,14 @@ via PP5PK B, IP 203.0.113.9 → module D · DCS
 ```
 
 The IP appears in the panel (on-air line and module lists) and in the events topic, never in
-"Last heard" or "Recent activity". For a transmission that comes through a link, the IP and the protocol are the link's
-(`via XLXBRA, IP 203.0.113.50 (PP5PK A) → module D · XLX`); the node behind the link has no IP. A node
-that already left uses the last IP seen.
+"Last heard" or "Recent activity". For a transmission that comes through a link, the IP is the link's
+(`via XLXBRA, IP 203.0.113.50 (PP5PK A) → module D`); the node behind the link has no IP, and no protocol is
+shown, because xlxd only knows the protocol of its own clients, not the one the speaker used on the other
+reflector. A node that already left uses the last IP seen.
+
+The protocol shown after the module is the one of the gateway node in xlxd's node list (DCS, DPlus,
+DExtra...). The text after the callsign in xlxd's heard list (`ID52`, `D75`...) is whatever the operator typed
+into the radio, so it is ignored.
 
 ## Troubleshooting
 
